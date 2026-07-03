@@ -842,17 +842,6 @@ where
 			);
 		})
 		.ok();
-	let pvd = resolve_pvd(relay_client, relay_parent_hash, para_id)
-		.await
-		.inspect_err(|err| {
-			tracing::warn!(
-				target: LOG_TARGET,
-				?relay_parent_hash,
-				?err,
-				"Could not resolve persisted validation data; resubmission entry will be skipped.",
-			);
-		})
-		.ok();
 
 	let mut blocks = Vec::new();
 	let mut proofs = Vec::new();
@@ -980,10 +969,6 @@ where
 			return Ok(None);
 		};
 
-		// Capture the parent's head before advancing to the freshly-built block; used to anchor the
-		// stored resubmission PVD's `parent_head` on this block's actual para parent.
-		let built_on_head = parent_header.encode();
-
 		parent_hash = built_block.block.header().hash();
 		parent_header = built_block.block.header().clone();
 
@@ -1003,13 +988,13 @@ where
 		}
 
 		let proof = Arc::new(built_block.proof);
-		if let (Some(relay_parent_session), Some(pvd)) = (session, pvd.as_ref()) {
+		if let Some(relay_parent_session) = session {
 			prepare_resubmission_aux_data::<Block>(
 				built_block.block.header().hash(),
 				proof.clone(),
 				relay_parent_header.clone(),
 				relay_parent_session,
-				pvd,
+				&validation_data,
 			)
 			.for_each(|(k, v)| {
 				import_block.auxiliary.push((k, Some(v)));

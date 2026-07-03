@@ -28,7 +28,10 @@ use cumulus_client_resubmission_store::{
 	prepare_resubmission_aux_data, prune_finalized_entries, prune_missed_finalized_entries,
 };
 use cumulus_primitives_core::{
-	relay_chain::{BlockId, Hash as RelayHash, Header as RelayHeader, SessionIndex},
+	relay_chain::{
+		BlockId, BlockNumber as RelayBlockNumber, Hash as RelayHash, Header as RelayHeader,
+		SessionIndex,
+	},
 	CoreInfo, CumulusDigestItem, PersistedValidationData, RelayBlockIdentifier,
 	SchedulingInfoPayload, SchedulingProof, SignedSchedulingInfo,
 };
