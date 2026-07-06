@@ -15,22 +15,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use futures::{FutureExt, TryFutureExt, future::BoxFuture};
-use pallet_revive::evm::{H160, U256};
-use pallet_revive_types::runtime_api::*;
-use sp_core::H256;
-use sp_timestamp::Timestamp;
-use std::future::Future;
-use subxt::{OnlineClient, ext::frame_metadata::v16::RuntimeMetadataV16, runtime_api::RuntimeApi};
+//! A version-aware access layer for pallet-revive's runtime API together with the provider that
+//! tracks which runtime API methods are available at which blocks.
 
 use crate::{
 	BlockId,
-	client::{Balance, ClientError},
+	client::{Balance, ClientError, SubstrateBlock, SubstrateBlockHeader},
 	subxt_client::{self, SrcChainConfig},
+};
+use codec::{Decode, Encode};
+use futures::{FutureExt, TryFutureExt, future::BoxFuture};
+use pallet_revive::evm::{H160, U256};
+use pallet_revive_types::runtime_api::*;
+use schnellru::{ByLength, LruMap};
+use sp_core::H256;
+use sp_timestamp::Timestamp;
+use std::{
+	future::Future,
+	sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+use subxt::{
+	OnlineClient,
+	config::substrate::DigestItem,
+	ext::frame_metadata::{OpaqueMetadata, RuntimeMetadata, RuntimeMetadataPrefixed},
+	runtime_api::RuntimeApi,
 };
 
 use MethodStatus::*;
 use MethodVersioningStatus::*;
+
+const LOG_TARGET: &str = "eth-rpc::version-aware-runtime-api";
 
 /// A version-aware runtime API wrapper for pallet-revive.
 ///
@@ -50,7 +64,7 @@ use MethodVersioningStatus::*;
 /// that holds the information and the knowledge of what runtime API functions are available and
 /// what isn't. Therefore it's not a 1:1 mapping.
 ///
-/// [`estimate_gas`]: Self::estimate_gas
+/// [`estimate_gas`]: VersionAwareRuntimeApi::estimate_gas
 pub struct VersionAwareRuntimeApi {
 	runtime_api: RuntimeApi<SrcChainConfig, OnlineClient<SrcChainConfig>>,
 	capabilities: ReviveRuntimeApiCapabilities,
@@ -201,6 +215,11 @@ impl VersionAwareRuntimeApi {
 	}
 
 	/// Dry run a transaction and return the [`EthTransactInfoV1`] for the transaction.
+	///
+	/// The runtime API functions are tried in order of expressiveness: the versioned
+	/// `eth_transact`, then `eth_transact_with_config` (both carry the timestamp override and the
+	/// state overrides), and only as a last resort the plain `eth_transact`, which carries
+	/// neither and is therefore skipped whenever state overrides are requested.
 	pub fn dry_run(
 		&self,
 		tx: GenericTransactionV1,
@@ -209,29 +228,13 @@ impl VersionAwareRuntimeApi {
 	) -> Option<BoxFuture<'_, Result<EthTransactInfoV1<Balance>, ClientError>>> {
 		let timestamp_override = block.is_pending().then(|| Timestamp::current().as_millis());
 
-		let eth_transact_future =
-			self.capabilities.eth_transact.handle::<'_, _, _, _, BoxFuture<'_, _>, _>(
-				|| {
-					if state_overrides.is_some() {
-						return None;
-					};
-
-					let tx = tx.clone();
-					let runtime_api = self.runtime_api.clone();
-					Some(Box::pin(async move {
-						let payload =
-							subxt_client::apis().revive_api().eth_transact(tx.into()).unvalidated();
-						runtime_api
-							.call(payload)
-							.await?
-							.map(|transact_info| transact_info.0)
-							.map_err(|err| ClientError::TransactError(err.0))
-					}))
-				},
-				|_| {
-					let tx = tx.clone();
-					let state_overrides = state_overrides.clone();
-					let runtime_api = self.runtime_api.clone();
+		let versioned_eth_transact = match self.capabilities.eth_transact {
+			Unavailable | Available(Unversioned) => None,
+			Available(Versioned(_)) => {
+				let tx = tx.clone();
+				let state_overrides = state_overrides.clone();
+				let runtime_api = self.runtime_api.clone();
+				Some(
 					async move {
 						let input = TransactInputPayloadV1 {
 							tx,
@@ -252,16 +255,17 @@ impl VersionAwareRuntimeApi {
 							})
 							.map_err(|err| ClientError::TransactError(err.0))
 					}
-				},
-			);
-		let eth_transact_with_config_future = self
-			.capabilities
-			.eth_transact_with_config
-			.handle::<'_, _, _, _, _, BoxFuture<'_, _>>(
-				|| {
-					let tx = tx.clone();
-					let state_overrides = state_overrides.clone();
-					let runtime_api = self.runtime_api.clone();
+					.boxed(),
+				)
+			},
+		};
+		let eth_transact_with_config = match self.capabilities.eth_transact_with_config {
+			Unavailable | Available(Versioned(_)) => None,
+			Available(Unversioned) => {
+				let tx = tx.clone();
+				let state_overrides = state_overrides.clone();
+				let runtime_api = self.runtime_api.clone();
+				Some(
 					async move {
 						let config = DryRunConfigV1 {
 							timestamp_override,
@@ -278,11 +282,32 @@ impl VersionAwareRuntimeApi {
 							.map(|transact_info| transact_info.0)
 							.map_err(|err| ClientError::TransactError(err.0))
 					}
-				},
-				|_| None::<BoxFuture<'_, _>>,
-			);
+					.boxed(),
+				)
+			},
+		};
+		let plain_eth_transact = match self.capabilities.eth_transact {
+			Unavailable | Available(Versioned(_)) => None,
+			Available(Unversioned) if state_overrides.is_some() => None,
+			Available(Unversioned) => {
+				let tx = tx.clone();
+				let runtime_api = self.runtime_api.clone();
+				Some(
+					async move {
+						let payload =
+							subxt_client::apis().revive_api().eth_transact(tx.into()).unvalidated();
+						runtime_api
+							.call(payload)
+							.await?
+							.map(|transact_info| transact_info.0)
+							.map_err(|err| ClientError::TransactError(err.0))
+					}
+					.boxed(),
+				)
+			},
+		};
 
-		eth_transact_future.or(eth_transact_with_config_future)
+		versioned_eth_transact.or(eth_transact_with_config).or(plain_eth_transact)
 	}
 
 	/// Get the nonce of the given address.
@@ -740,6 +765,177 @@ impl VersionAwareRuntimeApi {
 	}
 }
 
+/// The number of blocks whose capabilities are kept in the provider's cache.
+///
+/// Sized to cover a full day of blocks at a two-second block time. This comfortably serves the
+/// typical usage pattern of the eth-rpc, where queries overwhelmingly target recent blocks; the
+/// capabilities of older blocks are recomputed on demand and cached again, evicting the least
+/// recently used entries.
+const CACHE_CAPACITY: u32 = 43_200;
+
+/// Hands out [`VersionAwareRuntimeApi`] instances for specific blocks, caching the
+/// [`ReviveRuntimeApiCapabilities`] that each one is constructed with.
+///
+/// Capabilities are cached per block hash in an LRU map, making every cached entry an immutable
+/// fact about that exact block: forks need no special handling because competing blocks have
+/// different hashes. The cache is populated in two ways:
+///
+/// * [`at`] computes the capabilities of a block on first use. This covers the very first
+///   computation when the client starts as well as queries for blocks that nothing has observed
+///   yet, such as historic blocks the backfill has not walked back to.
+/// * [`observe_block`] is fed every block seen by the block subscriptions and by the backward sync,
+///   and propagates capabilities between a block and its parent so that steady-state operation
+///   requires no computations at all.
+///
+/// [`at`]: Self::at
+/// [`observe_block`]: Self::observe_block
+#[derive(Clone)]
+pub struct VersionAwareRuntimeApiProvider {
+	/// The subxt client through which the capabilities of blocks are computed.
+	api: OnlineClient<SrcChainConfig>,
+	/// The capabilities of the most recently used blocks, keyed by block hash.
+	cache: Arc<Mutex<LruMap<H256, Arc<ReviveRuntimeApiCapabilities>>>>,
+}
+
+impl VersionAwareRuntimeApiProvider {
+	/// Creates a provider with an empty cache which computes capabilities through the given
+	/// client.
+	pub fn new(api: OnlineClient<SrcChainConfig>) -> Self {
+		Self { api, cache: Arc::new(Mutex::new(LruMap::new(ByLength::new(CACHE_CAPACITY)))) }
+	}
+
+	/// Returns the version-aware runtime API of the given block, computing and caching the
+	/// block's capabilities if they are not cached yet.
+	pub async fn at(&self, block_hash: H256) -> Result<VersionAwareRuntimeApi, ClientError> {
+		let capabilities = self.capabilities(block_hash).await?;
+		Ok(VersionAwareRuntimeApi::new(self.api.runtime_api().at(block_hash), *capabilities))
+	}
+
+	/// Records a block seen by a block subscription or by the backward sync.
+	///
+	/// A block without the runtime-upgrade marker in its header ran the same runtime as its
+	/// parent, so the capabilities of whichever of the two is cached are propagated to the other
+	/// (computing them once from the block's state when neither is cached). This keeps the cache
+	/// growing forward with the subscriptions and backward with the backfill without any network
+	/// traffic. A block carrying the marker gets capabilities computed from its own state
+	/// instead, since its parent ran a different runtime.
+	pub(crate) async fn observe_block(&self, block: &SubstrateBlock) -> Result<(), ClientError> {
+		let block_hash = block.hash();
+		let parent_hash = block.header().parent_hash;
+
+		if runtime_environment_updated(block.header()) {
+			if self.lock_cache().get(&block_hash).is_none() {
+				let computed = self.compute(block_hash).await?;
+				// An upgrade which did not change the revive runtime API keeps the parent's
+				// capabilities: share the parent's allocation instead of storing a copy.
+				let capabilities = match self.lock_cache().get(&parent_hash).cloned() {
+					Some(parent) if *parent == computed => parent,
+					_ => Arc::new(computed),
+				};
+				self.lock_cache().insert(block_hash, capabilities);
+			}
+			return Ok(());
+		}
+
+		// Genesis has no parent to propagate capabilities between.
+		if block.number() == 0 {
+			self.capabilities(block_hash).await?;
+			return Ok(());
+		}
+
+		let (parent, own) = {
+			let mut cache = self.lock_cache();
+			(cache.get(&parent_hash).cloned(), cache.get(&block_hash).cloned())
+		};
+		match (parent, own) {
+			(Some(_), Some(_)) => {},
+			(Some(parent), None) => {
+				self.lock_cache().insert(block_hash, parent);
+			},
+			(None, Some(own)) => {
+				self.lock_cache().insert(parent_hash, own);
+			},
+			(None, None) => {
+				let capabilities = Arc::new(self.compute(block_hash).await?);
+				let mut cache = self.lock_cache();
+				cache.insert(block_hash, capabilities.clone());
+				cache.insert(parent_hash, capabilities);
+			},
+		}
+
+		Ok(())
+	}
+
+	/// Returns the capabilities of the given block, computing and caching them if they are not
+	/// cached yet.
+	async fn capabilities(
+		&self,
+		block_hash: H256,
+	) -> Result<Arc<ReviveRuntimeApiCapabilities>, ClientError> {
+		if let Some(capabilities) = self.lock_cache().get(&block_hash).cloned() {
+			return Ok(capabilities);
+		}
+
+		let capabilities = Arc::new(self.compute(block_hash).await?);
+		self.lock_cache().insert(block_hash, capabilities.clone());
+		Ok(capabilities)
+	}
+
+	/// Computes the capabilities of the given block from its state.
+	async fn compute(&self, block_hash: H256) -> Result<ReviveRuntimeApiCapabilities, ClientError> {
+		let capabilities = match self.fetch_runtime_metadata(block_hash).await? {
+			Some(metadata) => {
+				ReviveRuntimeApiCapabilities::new(&metadata, self.api.runtime_api().at(block_hash))
+					.await
+			},
+			None => ReviveRuntimeApiCapabilities::default(),
+		};
+		log::debug!(target: LOG_TARGET,
+			"Computed the revive runtime API capabilities of block {block_hash:?}");
+		Ok(capabilities)
+	}
+
+	/// Fetches the runtime metadata stored at the given block, preferring the newest metadata
+	/// version and falling back to older ones for blocks whose runtime predates it. Returns
+	/// [`None`] when the block's runtime knows the versioned metadata runtime API but supports
+	/// none of the requested versions; runtimes so old that they lack the versioned metadata
+	/// runtime API altogether (all of which predate pallet-revive) yield an error instead.
+	async fn fetch_runtime_metadata(
+		&self,
+		block_hash: H256,
+	) -> Result<Option<RuntimeMetadata>, ClientError> {
+		for version in [16u32, 15] {
+			let response = self
+				.api
+				.backend()
+				.call("Metadata_metadata_at_version", Some(&version.encode()), block_hash)
+				.await?;
+			if let Some(metadata) = Option::<OpaqueMetadata>::decode(&mut response.as_slice())? {
+				let prefixed = RuntimeMetadataPrefixed::decode(&mut metadata.0.as_slice())?;
+				return Ok(Some(prefixed.1));
+			}
+		}
+
+		Ok(None)
+	}
+
+	/// Locks the cache, tolerating lock poisoning since the cache holds no invariants beyond the
+	/// cached entries themselves.
+	fn lock_cache(&self) -> MutexGuard<'_, LruMap<H256, Arc<ReviveRuntimeApiCapabilities>>> {
+		self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+}
+
+/// Whether the block header carries the marker that frame-system deposits when the runtime is
+/// upgraded.
+fn runtime_environment_updated(header: &SubstrateBlockHeader) -> bool {
+	header
+		.digest
+		.logs
+		.iter()
+		.any(|log| matches!(log, DigestItem::RuntimeEnvironmentUpdated))
+}
+
 /// Stores the capabilities of pallet-revive's runtime API.
 ///
 /// New methods were added to pallet-revive over time without making proper use of frame's API
@@ -785,27 +981,48 @@ impl ReviveRuntimeApiCapabilities {
 	/// This requires the metadata and the runtime API at the same block in order to be constructed.
 	/// If they come from different blocks then the object created might end up with corrupted state
 	/// that is not representative of any real block on the network.
+	///
+	/// Runtime API information only exists in metadata V15 and V16, so those are the versions this
+	/// constructor understands. For any older metadata no method is reported as available, which
+	/// is accurate in practice since runtimes without V15 metadata predate pallet-revive.
 	pub async fn new(
-		metadata: &RuntimeMetadataV16,
+		metadata: &RuntimeMetadata,
 		runtime_api: RuntimeApi<SrcChainConfig, OnlineClient<SrcChainConfig>>,
 	) -> Self {
-		let version_declarations =
-			runtime_api.call(subxt_client::apis().revive_api().version_declarations()).await;
+		let version_declarations = runtime_api
+			.call(subxt_client::apis().revive_api().version_declarations().unvalidated())
+			.await;
+
+		let v15_methods = match metadata {
+			RuntimeMetadata::V15(metadata) => Some(
+				metadata
+					.apis
+					.iter()
+					.filter(|runtime_api| runtime_api.name == "ReviveApi")
+					.flat_map(|api| api.methods.iter())
+					.map(|method| method.name.as_str()),
+			),
+			_ => None,
+		}
+		.into_iter()
+		.flatten();
+		let v16_methods = match metadata {
+			RuntimeMetadata::V16(metadata) => metadata
+				.apis
+				.iter()
+				.filter(|runtime_api| runtime_api.name == "ReviveApi")
+				.max_by(|a, b| a.version.0.cmp(&b.version.0))
+				.map(|api| api.methods.iter().map(|method| method.name.as_str())),
+			_ => None,
+		}
+		.into_iter()
+		.flatten();
 
 		version_declarations
 			.iter()
 			.flat_map(|declarations| declarations.0.iter())
 			.map(|(method, version)| (method, Versioned(*version)))
-			.chain(
-				metadata
-					.apis
-					.iter()
-					.filter(|runtime_api| runtime_api.name == "ReviveApi")
-					.max_by(|a, b| a.version.0.cmp(&b.version.0))
-					.into_iter()
-					.flat_map(|api| api.methods.iter())
-					.map(|method| (method.name.as_str(), Unversioned)),
-			)
+			.chain(v15_methods.chain(v16_methods).map(|method| (method, Unversioned)))
 			.fold(Self::default(), |this, (method, versioning_status)| {
 				this.with_method(method, versioning_status)
 			})
